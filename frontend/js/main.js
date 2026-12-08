@@ -22,7 +22,8 @@ function showToast(message, type = 'success', duration = 5000) {
     toast.id = 'zatca-toast';
     toast.className = `fixed bottom-6 left-1/2 transform -translate-x-1/2 z-[9999] ${colors[type]} text-white px-6 py-4 rounded-xl shadow-2xl flex items-center gap-3 text-sm font-bold transition-all duration-300`;
     toast.style.minWidth = '320px';
-    toast.innerHTML = `<i class="fas ${icons[type]} text-xl"></i><span>${message}</span>`;
+    toast.style.maxWidth = '90vw';
+    toast.innerHTML = `<i class="fas ${icons[type]} text-xl"></i><span>${escapeHtml(String(message ?? ''))}</span>`;
     document.body.appendChild(toast);
 
     setTimeout(() => {
@@ -974,6 +975,46 @@ document.getElementById('bond-form').addEventListener('submit', async (e) => {
 });
 
 // --- ZATCA Manual Upload ---
+function extractZatcaFailureReason(zatcaResponse) {
+    if (!zatcaResponse) return '';
+    try {
+        const parsed = typeof zatcaResponse === 'string' ? JSON.parse(zatcaResponse) : zatcaResponse;
+        if (parsed.httpStatus === 429 || parsed.body?.error_code === 1015) {
+            const waitSec = parsed.retryAfter || parsed.body?.retry_after || 30;
+            return `تجاوز حد الطلبات المؤقت (429) — أعد المحاولة بعد ${waitSec} ثانية`;
+        }
+        const firstErr = parsed.errorMessages?.[0] || parsed.validationResults?.errorMessages?.[0];
+        if (firstErr?.message) {
+            return firstErr.code ? `${firstErr.code}: ${firstErr.message}` : firstErr.message;
+        }
+        if (parsed.reasonMessage) {
+            return parsed.reasonCode && parsed.reasonCode !== 'UNKNOWN_ERROR'
+                ? `${parsed.reasonCode}: ${parsed.reasonMessage}`
+                : parsed.reasonMessage;
+        }
+        return parsed.error || parsed.message || '';
+    } catch (_) {
+        return '';
+    }
+}
+
+async function parseZatcaApiResponse(res) {
+    const rawText = await res.text();
+    try {
+        return JSON.parse(rawText);
+    } catch (_) {
+        return {
+            success: false,
+            message: `استجابة غير متوقعة من الخادم (${res.status})`,
+            details: { httpStatus: res.status, rawText: rawText.slice(0, 200) }
+        };
+    }
+}
+
+function sleepClient(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+}
+
 async function loadZatcaInvoices() {
     const statusFilter = document.getElementById('zatca-filter-status').value;
     const startDate = document.getElementById('zatca-start-date').value;
@@ -1012,8 +1053,12 @@ async function loadZatcaInvoices() {
             statusHtml = '<span class="px-2 py-1 rounded-full text-xs font-bold bg-green-100 text-green-800"><i class="fas fa-check-circle ml-1"></i>تم الرفع بنجاح</span>';
             actionHtml = '<button disabled class="btn bg-gray-300 text-gray-600 cursor-not-allowed opacity-70 text-xs px-3 py-1"><i class="fas fa-check ml-1"></i>تم الرفع</button>';
         } else if (zStatus === 'FAILED') {
-            statusHtml = '<span class="px-2 py-1 rounded-full text-xs font-bold bg-red-100 text-red-800"><i class="fas fa-times-circle ml-1"></i>فشل الرفع</span>';
-            actionHtml = `<button onclick="uploadToZatca(${inv.id})" class="btn bg-red-500 hover:bg-red-600 text-white text-xs px-3 py-1"><i class="fas fa-redo ml-1"></i>إعادة المحاولة</button>`;
+            const failReason = extractZatcaFailureReason(inv.zatca_response);
+            const failReasonHtml = failReason
+                ? `<div class="text-[11px] text-red-700 mt-1 max-w-xs leading-snug" title="${escapeHtml(failReason)}">${escapeHtml(failReason)}</div>`
+                : '';
+            statusHtml = `<span class="px-2 py-1 rounded-full text-xs font-bold bg-red-100 text-red-800"><i class="fas fa-times-circle ml-1"></i>فشل الرفع</span>${failReasonHtml}`;
+            actionHtml = `<button onclick="uploadToZatca(${inv.id}, this)" class="btn bg-red-500 hover:bg-red-600 text-white text-xs px-3 py-1"><i class="fas fa-redo ml-1"></i>إعادة المحاولة</button>`;
         } else {
             // Pending or draft
             statusHtml = '<span class="px-2 py-1 rounded-full text-xs font-bold bg-yellow-100 text-yellow-800"><i class="fas fa-clock ml-1"></i>في الانتظار</span>';
@@ -1021,7 +1066,7 @@ async function loadZatcaInvoices() {
             if (inv.status === 'Draft') {
                 actionHtml = '<span class="text-xs text-gray-500">مطلوب اعتماد الفاتورة</span>';
             } else {
-                actionHtml = `<button onclick="uploadToZatca(${inv.id})" class="btn bg-purple-600 hover:bg-purple-700 text-white text-xs px-3 py-1 shadow-sm"><i class="fas fa-cloud-upload-alt ml-1"></i>رفع للزكاة</button>`;
+                actionHtml = `<button onclick="uploadToZatca(${inv.id}, this)" class="btn bg-purple-600 hover:bg-purple-700 text-white text-xs px-3 py-1 shadow-sm"><i class="fas fa-cloud-upload-alt ml-1"></i>رفع للزكاة</button>`;
             }
         }
         
@@ -1032,7 +1077,7 @@ async function loadZatcaInvoices() {
             </td>
             <td><span class="font-mono font-bold text-blue-600">#${inv.id}</span></td>
             <td>${inv.date}</td>
-            <td class="font-bold text-gray-700">${inv.company_name}</td>
+            <td class="font-bold text-gray-700">${escapeHtml(inv.company_name || '')}</td>
             <td class="font-bold font-mono">${formatCurrency(inv.total_after_tax)}</td>
             <td>${statusHtml}</td>
             <td>${actionHtml}</td>
@@ -1040,32 +1085,38 @@ async function loadZatcaInvoices() {
     `}).join('');
 }
 
-async function uploadToZatca(id) {
+async function uploadToZatca(id, btnEl) {
     if (!confirm('هل أنت متأكد من إرسال هذه الفاتورة إلى هيئة الزكاة والضريبة والجمارك؟ لا يمكن التراجع عن هذا الإجراء.')) return;
     
-    // Show loading state on button
-    const btn = event.currentTarget;
-    const originalHtml = btn.innerHTML;
-    btn.innerHTML = '<i class="fas fa-spinner fa-spin ml-1"></i>جاري الرفع...';
-    btn.disabled = true;
+    const btn = btnEl || (typeof event !== 'undefined' ? event.currentTarget : null);
+    const originalHtml = btn ? btn.innerHTML : '';
+    if (btn) {
+        btn.innerHTML = '<i class="fas fa-spinner fa-spin ml-1"></i>جاري الرفع...';
+        btn.disabled = true;
+    }
     
     try {
         const res = await fetch(`/api/invoices/${id}/zatca`, { method: 'POST' });
-        const data = await res.json();
+        const data = await parseZatcaApiResponse(res);
         
         if (data.success) {
             showToast('✅ ' + data.message, 'success');
         } else {
-            showToast('❌ ' + data.message, 'error', 8000);
-            if (data.details && data.details.errorMessages) {
+            const detailMsg = data.details?.reasonMessage || data.message || 'فشل الإرسال للزكاة';
+            showToast('❌ ' + detailMsg, 'error', 9000);
+            if (data.details?.errorMessages?.length) {
                 console.error('ZATCA Errors:', data.details.errorMessages);
             }
         }
     } catch (err) {
         showToast('❌ حدث خطأ في الاتصال بالسيرفر', 'error');
+    } finally {
+        if (btn) {
+            btn.innerHTML = originalHtml;
+            btn.disabled = false;
+        }
     }
     
-    // Reload list
     loadZatcaInvoices();
 }
 
@@ -1074,7 +1125,7 @@ function toggleAllZatcaSelection(source) {
     checkboxes.forEach(cb => cb.checked = source.checked);
 }
 
-async function uploadSelectedToZatca() {
+async function uploadSelectedToZatca(btnEl) {
     const selected = Array.from(document.querySelectorAll('.zatca-checkbox:checked')).map(cb => cb.value);
     if (selected.length === 0) {
         showToast('الرجاء تحديد فاتورة واحدة على الأقل', 'warning');
@@ -1083,34 +1134,63 @@ async function uploadSelectedToZatca() {
     
     if (!confirm(`هل أنت متأكد من إرسال عدد ${selected.length} فواتير إلى هيئة الزكاة والضريبة والجمارك؟ لا يمكن التراجع.`)) return;
     
-    const btn = event.currentTarget;
-    const originalHtml = btn.innerHTML;
-    btn.innerHTML = '<i class="fas fa-spinner fa-spin ml-2"></i> جاري الإرسال...';
-    btn.disabled = true;
+    const btn = btnEl || (typeof event !== 'undefined' ? event.currentTarget : null);
+    const originalHtml = btn ? btn.innerHTML : '';
+    if (btn) btn.disabled = true;
     
     let successCount = 0;
     let failCount = 0;
+    let lastErrorMessage = '';
     
-    for (const id of selected) {
-        try {
-            const res = await fetch(`/api/invoices/${id}/zatca`, { method: 'POST' });
-            const data = await res.json();
-            if (data.success) {
-                successCount++;
-            } else {
-                failCount++;
+    try {
+        for (let idx = 0; idx < selected.length; idx++) {
+            const id = selected[idx];
+            if (btn) {
+                btn.innerHTML = `<i class="fas fa-spinner fa-spin ml-2"></i> جاري الإرسال (${idx + 1} / ${selected.length})...`;
             }
-        } catch (e) {
-            failCount++;
+            try {
+                let res = await fetch(`/api/invoices/${id}/zatca`, { method: 'POST' });
+                let data = await parseZatcaApiResponse(res);
+
+                // If rate-limited (429), wait once for the requested cooldown and retry
+                if (!data.success && (res.status === 429 || data.details?.httpStatus === 429)) {
+                    const waitSec = Math.min(Number(data.retryAfter || data.details?.retryAfter || 30), 35) + 1;
+                    if (btn) {
+                        btn.innerHTML = `<i class="fas fa-hourglass-half ml-2"></i> انتظار ${waitSec}ث لتخفيف الضغط عن الهيئة...`;
+                    }
+                    await sleepClient(waitSec * 1000);
+                    res = await fetch(`/api/invoices/${id}/zatca`, { method: 'POST' });
+                    data = await parseZatcaApiResponse(res);
+                }
+
+                if (data.success) {
+                    successCount++;
+                } else {
+                    failCount++;
+                    lastErrorMessage = data.details?.reasonMessage || data.message || lastErrorMessage;
+                }
+            } catch (e) {
+                failCount++;
+                lastErrorMessage = e.message || lastErrorMessage;
+            }
+
+            // Pace sequential requests to avoid triggering Cloudflare 429 rate limits
+            if (idx < selected.length - 1) {
+                await sleepClient(2500);
+            }
+        }
+    } finally {
+        if (btn) {
+            btn.innerHTML = originalHtml;
+            btn.disabled = false;
         }
     }
     
-    btn.innerHTML = originalHtml;
-    btn.disabled = false;
+    const summaryMsg = failCount > 0 && lastErrorMessage
+        ? `تم إرسال ${successCount} بنجاح، وفشل ${failCount} (${lastErrorMessage})`
+        : `تم إرسال ${successCount} بنجاح، وفشل ${failCount}`;
+    showToast(summaryMsg, failCount === 0 ? 'success' : (successCount > 0 ? 'warning' : 'error'), 8000);
     
-    showToast(`تم إرسال ${successCount} بنجاح، وفشل ${failCount}`, successCount > 0 ? 'success' : 'error', 5000);
-    
-    // Uncheck select all
     const selectAll = document.getElementById('zatca-select-all');
     if (selectAll) selectAll.checked = false;
     

@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node -r dotenv/config app_pg.js",
     "dev": "node app_pg.js",
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --test test/*.test.js",
     "zatca:onboard": "node ./zatca-integration/src/tax/onboarding.js",
     "zatca:onboard-full": "node ./zatca-integration/full_onboarding.js"
   },
@@ -26,6 +26,7 @@
   "dependencies": {
     "axios": "^1.13.2",
     "body-parser": "^2.2.0",
+    "decimal.js": "^10.6.0",
     "dotenv": "^17.2.3",
     "express": "^5.1.0",
     "express-session": "^1.18.2",

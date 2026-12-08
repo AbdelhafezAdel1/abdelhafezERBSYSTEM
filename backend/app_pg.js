@@ -180,6 +180,7 @@ function isOldQR(qrBase64) {
 
 const zatcaRoutes = require("./routes/zatca");
 const taxRegisterRoutes = require("./routes/taxRegister");
+const { reportSimplifiedInvoice } = require("./utils/zatcaService");
 app.use("/api/zatca", zatcaRoutes);
 app.use("/api/tax-register", taxRegisterRoutes);
 
@@ -735,7 +736,7 @@ app.post("/api/invoices/:id/zatca", async (req, res) => {
   const invoiceId = req.params.id;
   try {
     const invoiceRes = await db.query("SELECT * FROM invoices WHERE id = $1", [invoiceId]);
-    if (invoiceRes.rows.length === 0) return res.status(404).json({ error: "الفاتورة غير موجودة" });
+    if (invoiceRes.rows.length === 0) return res.status(404).json({ success: false, message: "الفاتورة غير موجودة" });
     
     const invoice = invoiceRes.rows[0];
     
@@ -744,50 +745,70 @@ app.post("/api/invoices/:id/zatca", async (req, res) => {
       return res.status(400).json({ success: false, message: "تم الإرسال مسبقاً لهيئة الزكاة ولا يمكن إعادة الإرسال" });
     }
 
+    if (invoice.status !== 'Final') {
+      return res.status(400).json({ success: false, message: "يجب اعتماد الفاتورة (نهائي) قبل رفعها لهيئة الزكاة" });
+    }
+
     // 2. تجميع البيانات
     const companyRes = await db.query("SELECT * FROM companies WHERE id = $1", [invoice.company_id]);
     const comp = companyRes.rows[0] || {};
     
     const itemsRes = await db.query("SELECT * FROM invoice_items WHERE invoice_id = $1", [invoiceId]);
     const items = itemsRes.rows;
+    if (!items || items.length === 0) {
+      return res.status(400).json({ success: false, message: "لا يمكن إرسال فاتورة بدون بنود" });
+    }
 
-    // 3. الإرسال
-    const zatcaRes = await fetch(`http://localhost:${process.env.PORT || 3100}/api/zatca/report`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        invoice: {
-          id: `INV-${invoiceId}`,
-          date: invoice.date,
-          total_before_tax: invoice.total_before_tax,
-          vat_amount: invoice.vat_amount,
-          total_after_tax: invoice.total_after_tax,
-          company_name: comp.name || 'عميل',
-          company_vat: comp.vat_number || ''
-        },
-        items: items.map(it => ({
-          description: it.description,
-          quantity: it.quantity,
-          unit_price: it.unit_price,
-          taxable: it.taxable == 1 || it.taxable === true
-        }))
-      })
+    // 3. الإرسال المباشر عبر خدمة ZATCA
+    const zatcaData = await reportSimplifiedInvoice({
+      invoice: {
+        id: `INV-${invoiceId}`,
+        date: invoice.date,
+        zatca_uuid: invoice.zatca_uuid || null,
+        total_before_tax: invoice.total_before_tax,
+        vat_amount: invoice.vat_amount,
+        total_after_tax: invoice.total_after_tax,
+        company_name: comp.name || 'عميل',
+        company_vat: comp.vat_number || ''
+      },
+      items: items.map(it => ({
+        description: it.description,
+        quantity: it.quantity,
+        unit_price: it.unit_price,
+        taxable: it.taxable == 1 || it.taxable === true
+      })),
+      db
     });
-    
-    const zatcaData = await zatcaRes.json();
-    const zatca_status = zatcaData.status || (zatcaData.success ? 'REPORTED' : 'FAILED');
+
+    const zatca_status = zatcaData.success
+      ? (zatcaData.status || 'REPORTED')
+      : 'FAILED';
+    const zatcaUuidToStore = zatcaData.uuid || invoice.zatca_uuid || null;
+    const reportedAt = new Date().toISOString();
     
     // 4. تحديث القاعدة
     await db.query(
-      "UPDATE invoices SET zatca_status = $1, zatca_reported_at = NOW(), zatca_response = $2 WHERE id = $3",
-      [zatca_status, JSON.stringify(zatcaData), invoiceId]
+      "UPDATE invoices SET zatca_status = $1, zatca_reported_at = NOW(), zatca_response = $2, zatca_uuid = COALESCE($3, zatca_uuid) WHERE id = $4",
+      [zatca_status, JSON.stringify(zatcaData), zatcaUuidToStore, invoiceId]
     );
-    DataCache.updateInvoice(invoiceId, { zatca_status });
+    DataCache.updateInvoice(invoiceId, {
+      zatca_status,
+      zatca_reported_at: reportedAt,
+      zatca_response: zatcaData,
+      zatca_uuid: zatcaUuidToStore
+    });
 
-    if (zatca_status === 'REPORTED' || zatca_status === 'REPORTED_WITH_WARNINGS') {
-       return res.json({ success: true, message: "تم الإرسال بنجاح", zatca_status });
+    if (zatcaData.success && (zatca_status === 'REPORTED' || zatca_status === 'CLEARED' || zatca_status === 'REPORTED_WITH_WARNINGS')) {
+       return res.json({ success: true, message: "تم الإرسال بنجاح", zatca_status, uuid: zatcaUuidToStore });
     } else {
-       return res.json({ success: false, message: "فشل الإرسال للزكاة", zatca_status, details: zatcaData });
+       const errorDetail = zatcaData.reasonMessage || zatcaData.error || "فشل الإرسال للزكاة";
+       return res.status(zatcaData.httpStatus && zatcaData.httpStatus >= 400 ? zatcaData.httpStatus : 502).json({
+         success: false,
+         message: errorDetail,
+         zatca_status,
+         retryAfter: zatcaData.retryAfter || null,
+         details: zatcaData
+       });
     }
 
   } catch (err) {
