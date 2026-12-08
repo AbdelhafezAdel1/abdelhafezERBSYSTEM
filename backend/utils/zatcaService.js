@@ -229,7 +229,9 @@ async function postToZatcaWithRetry(endpoint, payload, creds, extraHeaders = {},
     const sleepFn = options.sleepFn || defaultSleep;
     const minIntervalMs = options.minIntervalMs ?? 1800;
     const timeoutMs = options.timeoutMs ?? 25000;
-    const max429Retries = options.max429Retries ?? 1;
+    // Do not automatically resend a rate-limited request. Surface Retry-After
+    // to the caller so batch operations can stop instead of adding more load.
+    const max429Retries = options.max429Retries ?? 0;
     const maxTransientRetries = options.maxTransientRetries ?? 2;
     const maxRetryAfterWaitMs = options.maxRetryAfterWaitMs ?? 35000;
 
@@ -325,8 +327,8 @@ function normalizeZatcaError(err) {
         return {
             httpStatus,
             reasonCode: 'CLOUDFLARE_BLOCKED',
-            reasonMessage: `تم حظر الاتصال من جدار حماية Cloudflare لبوابة الهيئة (403)${ipPart}${rayPart}. هذا حظر من طرف Cloudflare/الهيئة وليس من بيانات الفاتورة.`,
-            retryAfter: null,
+            reasonMessage: `تم حظر الاتصال من جدار حماية Cloudflare لبوابة الهيئة (${httpStatus})${ipPart}${rayPart}. هذا حظر من طرف Cloudflare/الهيئة وليس من بيانات الفاتورة.`,
+            retryAfter,
             errorMessages: [],
             warningMessages: [],
             body: cfBlock

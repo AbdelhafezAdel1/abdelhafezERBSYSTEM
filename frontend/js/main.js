@@ -1141,6 +1141,10 @@ async function uploadSelectedToZatca(btnEl) {
     let successCount = 0;
     let failCount = 0;
     let lastErrorMessage = '';
+    let stoppedOnForbiddenResponse = false;
+    let stoppedOnRateLimit = false;
+    let rateLimitWaitSec = null;
+    let unattemptedCount = 0;
     
     try {
         for (let idx = 0; idx < selected.length; idx++) {
@@ -1152,15 +1156,22 @@ async function uploadSelectedToZatca(btnEl) {
                 let res = await fetch(`/api/invoices/${id}/zatca`, { method: 'POST' });
                 let data = await parseZatcaApiResponse(res);
 
-                // If rate-limited (429), wait once for the requested cooldown and retry
+                const reasonCode = data.details?.reasonCode || data.reasonCode;
                 if (!data.success && (res.status === 429 || data.details?.httpStatus === 429)) {
-                    const waitSec = Math.min(Number(data.retryAfter || data.details?.retryAfter || 30), 35) + 1;
-                    if (btn) {
-                        btn.innerHTML = `<i class="fas fa-hourglass-half ml-2"></i> انتظار ${waitSec}ث لتخفيف الضغط عن الهيئة...`;
-                    }
-                    await sleepClient(waitSec * 1000);
-                    res = await fetch(`/api/invoices/${id}/zatca`, { method: 'POST' });
-                    data = await parseZatcaApiResponse(res);
+                    failCount++;
+                    rateLimitWaitSec = Number(data.retryAfter || data.details?.retryAfter || 30);
+                    lastErrorMessage = data.details?.reasonMessage || data.message || 'تم تجاوز حد الطلبات (429)';
+                    stoppedOnRateLimit = true;
+                    unattemptedCount = selected.length - idx - 1;
+                    break;
+                }
+
+                if (!data.success && (res.status === 403 || reasonCode === 'CLOUDFLARE_BLOCKED')) {
+                    failCount++;
+                    lastErrorMessage = data.details?.reasonMessage || data.message || 'تم رفض الاتصال (403)';
+                    stoppedOnForbiddenResponse = true;
+                    unattemptedCount = selected.length - idx - 1;
+                    break;
                 }
 
                 if (data.success) {
@@ -1186,7 +1197,11 @@ async function uploadSelectedToZatca(btnEl) {
         }
     }
     
-    const summaryMsg = failCount > 0 && lastErrorMessage
+    const summaryMsg = stoppedOnForbiddenResponse
+        ? `توقف الإرسال الجماعي بعد رد 403. تم إرسال ${successCount} بنجاح، وفشل ${failCount}، ولم تتم محاولة ${unattemptedCount} فاتورة متبقية (${lastErrorMessage})`
+        : stoppedOnRateLimit
+        ? `أوقفنا الإرسال الجماعي بعد رد 429. تم إرسال ${successCount} بنجاح، وفشل ${failCount}، ولم تتم محاولة ${unattemptedCount} فاتورة. انتظر ${rateLimitWaitSec} ثانية قبل المحاولة مجددًا (${lastErrorMessage})`
+        : failCount > 0 && lastErrorMessage
         ? `تم إرسال ${successCount} بنجاح، وفشل ${failCount} (${lastErrorMessage})`
         : `تم إرسال ${successCount} بنجاح، وفشل ${failCount}`;
     showToast(summaryMsg, failCount === 0 ? 'success' : (successCount > 0 ? 'warning' : 'error'), 8000);
