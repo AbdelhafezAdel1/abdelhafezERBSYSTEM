@@ -163,6 +163,7 @@ function buildHeaders(creds) {
     const auth = 'Basic ' + Buffer.from(`${base64Token}:${cleanSecret}`).toString('base64');
     return {
         'Authorization': creds ? auth : 'Basic ' + Buffer.from('test:test').toString('base64'),
+        'Accept': 'application/json',
         'Accept-Version': 'V2',
         'Accept-Language': 'en',
         'Content-Type': 'application/json'
@@ -244,6 +245,7 @@ async function postToZatcaWithRetry(endpoint, payload, creds, extraHeaders = {},
                 const headers = buildHeaders(currentCreds);
                 const filteredHeaders = {
                     Authorization: headers.Authorization,
+                    Accept: headers.Accept,
                     'Accept-Version': headers['Accept-Version'],
                     'Accept-Language': headers['Accept-Language'],
                     'Content-Type': headers['Content-Type']
@@ -294,11 +296,44 @@ async function postToZatcaWithRetry(endpoint, payload, creds, extraHeaders = {},
     throw lastError || new Error('ZATCA authentication failed');
 }
 
+function extractCloudflareBlockInfo(body) {
+    if (typeof body !== 'string') return null;
+    const isCfBlock =
+        body.includes('Attention Required! | Cloudflare') ||
+        body.includes('Sorry, you have been blocked') ||
+        body.includes('cf-error-details');
+    if (!isCfBlock) return null;
+
+    const rayMatch = body.match(/Cloudflare Ray ID:\s*<strong[^>]*>([^<]+)<\/strong>/i);
+    const ipMatch = body.match(/id="cf-footer-ip"[^>]*>([^<]+)<\/span>/i);
+    return {
+        cloudflareBlocked: true,
+        rayId: rayMatch ? rayMatch[1].trim() : null,
+        blockedIp: ipMatch ? ipMatch[1].trim() : null
+    };
+}
+
 function normalizeZatcaError(err) {
-    const body = err.response?.data;
+    const rawBody = err.response?.data;
     const httpStatus = err.response?.status || 500;
     const retryAfter = httpStatus === 429 ? (extractRetryAfterSeconds(err) ?? 30) : null;
 
+    const cfBlock = extractCloudflareBlockInfo(rawBody);
+    if (cfBlock) {
+        const ipPart = cfBlock.blockedIp ? ` على IP الخادم (${cfBlock.blockedIp})` : '';
+        const rayPart = cfBlock.rayId ? ` — Ray ID: ${cfBlock.rayId}` : '';
+        return {
+            httpStatus,
+            reasonCode: 'CLOUDFLARE_BLOCKED',
+            reasonMessage: `تم حظر الاتصال من جدار حماية Cloudflare لبوابة الهيئة (403)${ipPart}${rayPart}. هذا حظر من طرف Cloudflare/الهيئة وليس من بيانات الفاتورة.`,
+            retryAfter: null,
+            errorMessages: [],
+            warningMessages: [],
+            body: cfBlock
+        };
+    }
+
+    const body = rawBody;
     const validationErrors = Array.isArray(body?.validationResults?.errorMessages)
         ? body.validationResults.errorMessages
         : [];
@@ -784,6 +819,7 @@ async function reportSimplifiedInvoice({
         };
     }
 
+    let signedUuid = invoice.zatca_uuid || invoice.uuid || null;
     try {
         const chain = (invoice.icv && invoice.pih)
             ? { icv: Number(invoice.icv), pih: invoice.pih }
@@ -796,9 +832,10 @@ async function reportSimplifiedInvoice({
             privateKey: resolvedKey,
             icv: chain.icv,
             pih: chain.pih,
-            invoiceUuid: invoice.zatca_uuid || invoice.uuid,
+            invoiceUuid: signedUuid,
             now: options.now || new Date()
         });
+        signedUuid = signed.uuid;
 
         const response = await postToZatcaWithRetry(
             `${ZATCA_BASE_URL}/invoices/reporting/single`,
@@ -878,6 +915,7 @@ async function reportSimplifiedInvoice({
         return {
             success: false,
             type: 'reporting',
+            uuid: signedUuid,
             ...zErr
         };
     }

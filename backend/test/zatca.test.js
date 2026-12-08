@@ -231,6 +231,18 @@ test('normalizeZatcaError formats Cloudflare 429 and ZATCA validation errors cle
     assert.equal(norm400.httpStatus, 400);
     assert.equal(norm400.reasonCode, 'BR-KSA-32');
     assert.equal(norm400.errorMessages.length, 1);
+
+    const err403 = new Error('Forbidden');
+    err403.response = {
+        status: 403,
+        data: '<html><head><title>Attention Required! | Cloudflare</title></head><body><h1>Sorry, you have been blocked</h1><span>Cloudflare Ray ID: <strong>a66d99ccd8692cf9</strong></span><span id="cf-footer-ip">74.220.48.67</span></body></html>'
+    };
+    const norm403 = zatcaService.normalizeZatcaError(err403);
+    assert.equal(norm403.httpStatus, 403);
+    assert.equal(norm403.reasonCode, 'CLOUDFLARE_BLOCKED');
+    assert.equal(norm403.body.rayId, 'a66d99ccd8692cf9');
+    assert.equal(norm403.body.blockedIp, '74.220.48.67');
+    assert.match(norm403.reasonMessage, /74\.220\.48\.67/);
 });
 
 test('reportSimplifiedInvoice rejects HTTP 200 responses when reportingStatus is NOT_REPORTED or errorMessages exist', async () => {
